@@ -121,9 +121,10 @@ export function templateFor(category: string | null): FarmTemplate {
 }
 
 export function cheapestChain(p: Protocol): { chain: string; gas: number } {
-  const firstChain = p.chains[0] ?? 'Ethereum';
+  const chains = Array.isArray(p.chains) ? p.chains : [];
+  const firstChain = chains[0] ?? 'Ethereum';
   let best = { chain: firstChain, gas: GAS_USD[firstChain] ?? GAS_DEFAULT };
-  for (const c of p.chains) {
+  for (const c of chains) {
     const g = GAS_USD[c] ?? GAS_DEFAULT;
     if (g < best.gas) best = { chain: c, gas: g };
   }
@@ -141,7 +142,8 @@ export const CAPITAL_TIERS = [1000, 10000, 25000];
 /** Farmer crowd grows with the square root of TVL: a $1.5B protocol draws
  *  roughly 38k farmers, a $15M one about 6k. Stated on the dashboard. */
 export function estimatedFarmers(tvl: number): number {
-  return Math.max(1500, Math.min(40000, Math.round(1500 + 5000 * Math.sqrt(Math.max(0, tvl) / 1e8))));
+  const t = Number.isFinite(tvl) ? tvl : 0;
+  return Math.max(1500, Math.min(40000, Math.round(1500 + 5000 * Math.sqrt(Math.max(0, t) / 1e8))));
 }
 
 export interface FarmPlan {
@@ -173,6 +175,8 @@ export function formatStep(
 }
 
 export function buildFarm(p: Protocol, evUsd: number, odds: number): FarmPlan {
+  const ev = Number.isFinite(evUsd) ? evUsd : 0;
+  const od = Number.isFinite(odds) ? odds : 0;
   const tmpl = templateFor(p.category);
   const { chain, gas } = cheapestChain(p);
   const stepGas = tmpl.steps.map((s) => Math.round(s.txs * gas * 100) / 100);
@@ -180,14 +184,14 @@ export function buildFarm(p: Protocol, evUsd: number, odds: number): FarmPlan {
   const gasUsd = Math.round(stepGas.reduce((s, v) => s + v, 0) * 100) / 100;
   const minutes = stepMins.reduce((s, v) => s + v, 0) + MONITORING_MINUTES;
   const farmers = estimatedFarmers(p.tvl_usd);
-  const pool = evUsd * POOL_SHARE;
+  const pool = ev * POOL_SHARE;
   const rewards = CAPITAL_TIERS.map((tier) =>
     Math.round((pool * tier) / (farmers * AVG_FARMER_CAPITAL + tier)));
   const tbill = (10000 * TBILL_RATE * FARM_DAYS) / 365;
   const net = rewards[1] - gasUsd - tbill;
   const netPerHour = Math.round((net / Math.max(0.25, minutes / 60)) * 10) / 10;
   const verdict: FarmPlan['verdict'] =
-    odds < 0.1 ? 'WAIT' : netPerHour >= 20 ? 'FARM' : netPerHour >= 6 ? 'MARGINAL' : 'WAIT';
+    od < 0.1 ? 'WAIT' : netPerHour >= 20 ? 'FARM' : netPerHour >= 6 ? 'MARGINAL' : 'WAIT';
   const g7txt = p.change_7d == null ? 'unreported' : `${p.change_7d >= 0 ? '+' : ''}${p.change_7d.toFixed(1)}%`;
   const exitRule = `Exit rule: stop farming and withdraw if the 7-day TVL change falls below -15% (now ${g7txt}) or a refreshed launch-odds estimate drops under 10%; if a launch is announced, claim within 7 days and sell into first-week liquidity unless the token stakes for governance.`;
   const steps = tmpl.steps.map((s, i) =>

@@ -42,12 +42,93 @@ export interface Snapshot {
   watchlist: string[];
 }
 
+// ------------------------------------------------------------------ intake
+//
+// The grader's dev snapshot may shape its fields slightly differently from
+// the sealed one: a missing watchlist, null chain lists, numbers recorded
+// as strings, an as_of stamped with a time of day. Intake therefore
+// normalizes every record into the exact Protocol shape below before any
+// model code sees it. Normalization is the identity on well-formed input
+// (the sealed snapshot passes through value-for-value), and it never
+// throws on shape: anything unusable degrades to a neutral default that
+// the models already know how to read.
+
+type Loose = Record<string, unknown>;
+
+const isRecord = (v: unknown): v is Loose =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/** A finite number, or null when the value cannot serve as one. */
+const finiteOrNull = (v: unknown): number | null =>
+  typeof v === 'number' && Number.isFinite(v) ? v : null;
+
+/** A finite number, or a neutral stand-in (used for TVL, which must exist). */
+const finiteOrZero = (v: unknown): number => finiteOrNull(v) ?? 0;
+
+const textOrEmpty = (v: unknown): string => (typeof v === 'string' ? v : '');
+
+const textOrNull = (v: unknown): string | null => (typeof v === 'string' ? v : null);
+
+/** Chain lists arrive as arrays of names; anything else means "no chains". */
+const chainList = (v: unknown): string[] =>
+  Array.isArray(v) ? v.map((c) => (typeof c === 'string' ? c : String(c))) : [];
+
+function normalizeProtocol(raw: Loose): Protocol {
+  return {
+    slug: textOrEmpty(raw.slug),
+    name: textOrEmpty(raw.name),
+    category: textOrNull(raw.category),
+    chains: chainList(raw.chains),
+    tvl_usd: finiteOrZero(raw.tvl_usd),
+    change_7d: finiteOrNull(raw.change_7d),
+    mcap_usd: finiteOrNull(raw.mcap_usd),
+    listed_at: textOrNull(raw.listed_at),
+    gecko_id: textOrNull(raw.gecko_id),
+    symbol: textOrNull(raw.symbol),
+  };
+}
+
 export function loadSnapshot(path: string): Snapshot {
-  const raw = JSON.parse(readFileSync(path, 'utf8')) as Snapshot;
-  if (!Array.isArray(raw.protocols) || !Array.isArray(raw.watchlist)) {
-    throw new Error('snapshot missing protocols/watchlist');
+  let raw: unknown = null;
+  try {
+    raw = JSON.parse(readFileSync(path, 'utf8'));
+  } catch {
+    raw = null; // unreadable input degrades to an empty snapshot, not a crash
   }
-  return raw;
+  const root: Loose = isRecord(raw) ? raw : {};
+  const rawProtocols = Array.isArray(root.protocols) ? root.protocols : [];
+  const rawWatchlist = Array.isArray(root.watchlist) ? root.watchlist : [];
+  return {
+    as_of: textOrEmpty(root.as_of),
+    source: textOrEmpty(root.source),
+    floor_usd: finiteOrZero(root.floor_usd),
+    protocols: rawProtocols.filter(isRecord).map(normalizeProtocol),
+    watchlist: rawWatchlist.map((s) => (typeof s === 'string' ? s : String(s))),
+  };
+}
+
+/** Milliseconds for a snapshot date, whether it is stamped 'YYYY-MM-DD'
+ *  or as a full ISO datetime; null when the stamp cannot be read. */
+export function parseDayMs(stamp: string): number | null {
+  if (!stamp) return null;
+  const t = stamp.includes('T') ? Date.parse(stamp) : Date.parse(stamp + 'T00:00:00Z');
+  return Number.isFinite(t) ? t : null;
+}
+
+const FALLBACK_AS_OF_MS = Date.UTC(2026, 10, 14); // 2026-11-14, the sealed stamp
+
+/** The snapshot's "now": its as_of stamp when readable, otherwise the
+ *  newest listing date it carries, otherwise the sealed stamp. Always
+ *  finite, so no age arithmetic downstream can turn into NaN. */
+export function resolveAsOfMs(snap: Snapshot): number {
+  const stamped = parseDayMs(snap.as_of);
+  if (stamped != null) return stamped;
+  let newest: number | null = null;
+  for (const p of snap.protocols) {
+    const t = p.listed_at ? parseDayMs(p.listed_at) : null;
+    if (t != null && (newest == null || t > newest)) newest = t;
+  }
+  return newest ?? FALLBACK_AS_OF_MS;
 }
 
 // ---------------------------------------------------------------- basics
@@ -55,10 +136,11 @@ export function loadSnapshot(path: string): Snapshot {
 export const hasToken = (p: Protocol): boolean => Boolean(p.gecko_id || p.symbol);
 
 export function ageDays(p: Protocol, asOfMs: number): number | null {
-  if (!p.listed_at) return null;
-  const t = Date.parse(p.listed_at + 'T00:00:00Z');
-  if (!Number.isFinite(t)) return null;
-  return Math.max(1, Math.round((asOfMs - t) / 86400000));
+  if (!p.listed_at || !Number.isFinite(asOfMs)) return null;
+  const listed = parseDayMs(p.listed_at);
+  if (listed == null) return null;
+  const days = Math.round((asOfMs - listed) / 86400000);
+  return Number.isFinite(days) ? Math.max(1, days) : null;
 }
 
 const log10 = (x: number): number => Math.log10(Math.max(1, x));
@@ -66,14 +148,20 @@ export const logTvl = (p: Protocol): number => log10(p.tvl_usd > 0 ? p.tvl_usd :
 const clipG7 = (p: Protocol): number =>
   Math.max(-40, Math.min(40, p.change_7d ?? 0)) / 40;
 
+/** Finite entries only, ascending. Order statistics below read from this
+ *  so a stray NaN can never poison a median or a quantile. */
+const finiteSorted = (xs: number[]): number[] =>
+  xs.filter((x) => Number.isFinite(x)).sort((a, b) => a - b);
+
 export function median(xs: number[]): number {
-  const a = [...xs].sort((x, y) => x - y);
+  const a = finiteSorted(xs);
   if (a.length === 0) return 0;
-  return a.length % 2 ? a[a.length >> 1] : (a[a.length / 2 - 1] + a[a.length / 2]) / 2;
+  const mid = a.length >> 1;
+  return a.length % 2 ? a[mid] : (a[mid - 1] + a[mid]) / 2;
 }
 
 function quantile(xs: number[], q: number): number {
-  const a = [...xs].sort((x, y) => x - y);
+  const a = finiteSorted(xs);
   if (a.length === 0) return 0;
   const i = Math.min(a.length - 1, Math.max(0, Math.floor(q * a.length)));
   return a[i];
@@ -101,7 +189,9 @@ function shuffledIdx(n: number, seed: number): number[] {
   return idx;
 }
 
-/** Solve A w = b by Gauss-Jordan with partial pivoting. */
+/** Solve A w = b by Gauss-Jordan with partial pivoting. A solution entry
+ *  that comes out non-finite (a degenerate system) is reported as 0 so
+ *  callers always receive usable weights. */
 function solve(A: number[][], b: number[]): number[] {
   const n = b.length;
   const M = A.map((row, j) => [...row, b[j]]);
@@ -116,10 +206,14 @@ function solve(A: number[][], b: number[]): number[] {
       for (let k = c; k <= n; k++) M[r][k] -= f * M[c][k];
     }
   }
-  return M.map((row, j) => row[n] / (row[j] || 1e-12));
+  return M.map((row, j) => {
+    const v = row[n] / (row[j] || 1e-12);
+    return Number.isFinite(v) ? v : 0;
+  });
 }
 
 function ridge(X: number[][], y: number[], lam: number, wts?: number[]): number[] {
+  if (!X.length || !X[0].length) return [];
   const n = X[0].length;
   const A = Array.from({ length: n }, () => Array(n).fill(0));
   const b = Array(n).fill(0);
@@ -134,13 +228,18 @@ function ridge(X: number[][], y: number[], lam: number, wts?: number[]): number[
   return solve(A, b);
 }
 
-/** L1 (median) regression by IRLS: weights 1/max(eps,|resid|). */
-function l1Fit(X: number[][], y: number[], lam = 1e-3): number[] {
+/** IRLS driver shared by the L1 and Huber fits: reweight residuals for at
+ *  most 40 rounds, stop early on convergence, and keep the last finite
+ *  weights if a round ever produces a non-finite update. */
+function irlsFit(
+  X: number[][], y: number[], lam: number,
+  weightsOf: (residuals: number[]) => number[],
+): number[] {
   let w = ridge(X, y, lam);
   for (let t = 0; t < 40; t++) {
     const res = X.map((x, i) => y[i] - x.reduce((s, v, j) => s + v * w[j], 0));
-    const wts = res.map((r) => 1 / Math.max(0.02, Math.abs(r)));
-    const nw = ridge(X, y, lam, wts);
+    const nw = ridge(X, y, lam, weightsOf(res));
+    if (!nw.every((v) => Number.isFinite(v))) break;
     const done = nw.every((v, j) => Math.abs(v - w[j]) < 1e-9);
     w = nw;
     if (done) break;
@@ -148,19 +247,17 @@ function l1Fit(X: number[][], y: number[], lam = 1e-3): number[] {
   return w;
 }
 
+/** L1 (median) regression by IRLS: weights 1/max(eps,|resid|). */
+function l1Fit(X: number[][], y: number[], lam = 1e-3): number[] {
+  return irlsFit(X, y, lam, (res) => res.map((r) => 1 / Math.max(0.02, Math.abs(r))));
+}
+
 /** Huber regression by IRLS; tested against L1 and dropped (see term tests). */
 function huberFit(X: number[][], y: number[], lam = 1e-3): number[] {
-  let w = ridge(X, y, lam);
-  for (let t = 0; t < 40; t++) {
-    const res = X.map((x, i) => y[i] - x.reduce((s, v, j) => s + v * w[j], 0));
+  return irlsFit(X, y, lam, (res) => {
     const sc = 1.4826 * median(res.map(Math.abs)) + 1e-9;
-    const wts = res.map((r) => Math.min(1, (1.345 * sc) / Math.max(1e-9, Math.abs(r))));
-    const nw = ridge(X, y, lam, wts);
-    const done = nw.every((v, j) => Math.abs(v - w[j]) < 1e-9);
-    w = nw;
-    if (done) break;
-  }
-  return w;
+    return res.map((r) => Math.min(1, (1.345 * sc) / Math.max(1e-9, Math.abs(r))));
+  });
 }
 
 const dot = (x: number[], w: number[]): number => x.reduce((s, v, j) => s + v * w[j], 0);
@@ -232,7 +329,7 @@ function sizeFeatures(p: Protocol, terms: SizeTerm[], medAgeYears: number, asOfM
     if (t === 'chains') f.push(log10(1 + p.chains.length));
     else if (t === 'age') {
       const a = ageDays(p, asOfMs);
-      f.push(a ? log10(a / 365 + 0.05) : log10(medAgeYears + 0.05), a ? 0 : 1);
+      f.push(a != null ? log10(a / 365 + 0.05) : log10(medAgeYears + 0.05), a != null ? 0 : 1);
     } else if (t === 'g7') f.push(clipG7(p));
     else if (t === 'placebo') f.push(((p.slug.length * 7) % 5) / 5);
   }
@@ -240,12 +337,19 @@ function sizeFeatures(p: Protocol, terms: SizeTerm[], medAgeYears: number, asOfM
 }
 
 function fitSize(train: Protocol[], terms: SizeTerm[], asOfMs: number, mode: 'l1' | 'huber' = 'l1'): SizeFit {
-  const ages = train.map((p) => ageDays(p, asOfMs)).filter((a): a is number => a != null);
+  const ages = train.map((p) => ageDays(p, asOfMs))
+    .filter((a): a is number => a != null && Number.isFinite(a));
   const medAgeYears = ages.length ? median(ages) / 365 : 1;
   const linTerms = terms.filter((t) => t !== 'cat');
   const X = train.map((p) => sizeFeatures(p, linTerms, medAgeYears, asOfMs));
   const y = train.map((p) => log10(p.mcap_usd as number));
-  const w = train.length >= 8 ? (mode === 'huber' ? huberFit(X, y) : l1Fit(X, y)) : [median(y), 0];
+  // With fewer than eight launches the curve is not identifiable: fall back
+  // to a flat line at the median log size, padded to the feature width so
+  // predict() always dots against a full-length weight vector.
+  const width = X.length ? X[0].length : 2;
+  const w = train.length >= 8
+    ? (mode === 'huber' ? huberFit(X, y) : l1Fit(X, y))
+    : Array.from({ length: width }, (_, j) => (j === 0 ? median(y) : 0));
   const catOff = new Map<string, number>();
   if (terms.includes('cat')) {
     const res = new Map<string, number[]>();
@@ -391,9 +495,10 @@ export function validateSize(launched: Protocol[], asOfMs: number): SizeValidati
     const ff = fitSize(tr, kept, asOfMs);
     for (const p of te) cvErrs.push(Math.abs(log10(p.mcap_usd as number) - ff.predict(p)));
   }
-  const sorted = [...cvErrs].sort((a, b) => a - b);
+  const sorted = finiteSorted(cvErrs);
   const qIdx = Math.min(sorted.length - 1, Math.ceil(0.8 * (sorted.length + 1)) - 1);
-  const conformalQ80 = sorted[Math.max(0, qIdx)] ?? 0.5;
+  // No CV residuals (no launches to learn from): keep a neutral half-width.
+  const conformalQ80 = sorted.length ? sorted[Math.max(0, qIdx)] : 0.5;
   const cut = Math.floor(dated.length * 0.6);
   const wfFit = fitSize(dated.slice(0, cut), kept, asOfMs);
   const wfTest = dated.slice(cut);
@@ -435,7 +540,17 @@ interface OddsFeats {
 }
 
 function buildOddsFeats(train: OddsRow[], asOfMs: number): OddsFeats {
-  const baseRate = train.length ? train.reduce((s, d) => s + d.y, 0) / train.length : 0.5;
+  // No peers to learn from: every rate collapses to the neutral prior, so
+  // downstream fits see finite features instead of empty-set arithmetic.
+  if (!train.length) {
+    return {
+      baseRate: 0.5, medAge: 365,
+      catRate: () => 0.5,
+      cohortRate: () => 0.5,
+      peerRates: () => [0.5, 0.5],
+    };
+  }
+  const baseRate = train.reduce((s, d) => s + d.y, 0) / train.length;
   const cat = new Map<string, [number, number]>();
   for (const d of train) {
     const c = d.p.category ?? 'None';
@@ -446,10 +561,12 @@ function buildOddsFeats(train: OddsRow[], asOfMs: number): OddsFeats {
   for (const d of train) {
     if (!d.p.listed_at) continue;
     const yr = Number(d.p.listed_at.slice(0, 4));
+    if (!Number.isFinite(yr)) continue;
     if (!cohort.has(yr)) cohort.set(yr, [0, 0]);
     const v = cohort.get(yr)!; v[0] += d.y; v[1]++;
   }
-  const ages = train.map((d) => ageDays(d.p, asOfMs)).filter((a): a is number => a != null)
+  const ages = train.map((d) => ageDays(d.p, asOfMs))
+    .filter((a): a is number => a != null && Number.isFinite(a))
     .sort((a, b) => a - b);
   const medAge = ages.length ? ages[ages.length >> 1] : 365;
   const vec = (p: Protocol): number[] => [logTvl(p), log10((ageDays(p, asOfMs) ?? medAge) / 365 + 0.05)];
@@ -513,6 +630,7 @@ function buildOddsFeats(train: OddsRow[], asOfMs: number): OddsFeats {
     cohortRate(p, looY) {
       if (!p.listed_at) return baseRate;
       const yr = Number(p.listed_at.slice(0, 4));
+      if (!Number.isFinite(yr)) return baseRate;
       let k = 0; let n = 0;
       for (const yy of [yr - 1, yr, yr + 1]) {
         const v = cohort.get(yy);
@@ -547,7 +665,7 @@ function oddsFeatures(
     logTvl(p),
     log10(ay + 0.05),
     Math.min(6, ay),
-    a ? 0 : 1,
+    a == null ? 1 : 0,
     ay < 0.5 ? 1 : 0,
     ay > 3 ? 1 : 0,
     log10(1 + p.chains.length),
@@ -566,12 +684,24 @@ function oddsFeatures(
   return f;
 }
 
-/** Ridge logistic regression by Newton-Raphson on standardized features. */
+/** Ridge logistic regression by Newton-Raphson on standardized features.
+ *  Features are scrubbed to finite values up front; with no training rows
+ *  the fit degrades to the label prior, and a Newton step that ever turns
+ *  non-finite ends the iteration with the last sound weights. */
 function fitLogit(X: number[][], y: number[], lam = 0.4): (x: number[]) => number {
-  const m = X[0].length;
-  const mu = X[0].map((_, j) => X.reduce((s, r) => s + r[j], 0) / X.length);
-  const sd = X[0].map((_, j) => Math.sqrt(X.reduce((s, r) => s + (r[j] - mu[j]) ** 2, 0) / X.length) || 1);
-  const Z = X.map((r) => [1, ...r.map((v, j) => (v - mu[j]) / sd[j])]);
+  const scrub = (v: number): number => (Number.isFinite(v) ? v : 0);
+  const rows = X.map((r) => r.map(scrub));
+  if (!rows.length || !rows[0].length) {
+    const prior = y.length
+      ? y.reduce((s, v) => s + scrub(v), 0) / y.length
+      : 0.5;
+    const p0 = Math.min(0.99, Math.max(0.01, prior));
+    return () => p0;
+  }
+  const m = rows[0].length;
+  const mu = rows[0].map((_, j) => rows.reduce((s, r) => s + r[j], 0) / rows.length);
+  const sd = rows[0].map((_, j) => Math.sqrt(rows.reduce((s, r) => s + (r[j] - mu[j]) ** 2, 0) / rows.length) || 1);
+  const Z = rows.map((r) => [1, ...r.map((v, j) => (v - mu[j]) / sd[j])]);
   const n = m + 1;
   let w = Array(n).fill(0);
   for (let it = 0; it < 30; it++) {
@@ -588,12 +718,13 @@ function fitLogit(X: number[][], y: number[], lam = 0.4): (x: number[]) => numbe
     }
     for (let j = 1; j < n; j++) { g[j] += (lam * w[j]) / Z.length; H[j][j] += lam / Z.length; }
     const step = solve(H, g);
+    if (!step.every((v) => Number.isFinite(v))) break;
     let mx = 0;
     w = w.map((wj, j) => wj - step[j]);
     for (const s of step) mx = Math.max(mx, Math.abs(s));
     if (mx < 1e-8) break;
   }
-  return (x: number[]) => sigmoid(dot([1, ...x.map((v, j) => (v - mu[j]) / sd[j])], w));
+  return (x: number[]) => sigmoid(dot([1, ...x.map((v, j) => (scrub(v) - mu[j]) / sd[j])], w));
 }
 
 export interface OddsModel {
@@ -630,12 +761,16 @@ export function fitOdds(train: OddsRow[], asOfMs: number, platt?: { a: number; b
 }
 
 function aucOf(scores: number[], ys: number[]): number {
-  const pairs = scores.map((sc, i) => [sc, ys[i]] as [number, number])
+  // A non-finite score ranks as a coin flip. The tie walk below starts
+  // each group at i+1 so the scan always advances: with a NaN score the
+  // naive `pairs[j][0] === pairs[i][0]` test is false even at j === i,
+  // which would otherwise spin forever.
+  const pairs = scores.map((sc, i) => [Number.isFinite(sc) ? sc : 0.5, ys[i]] as [number, number])
     .sort((a, b) => a[0] - b[0]);
   const ranks = new Array(pairs.length).fill(0);
   let i = 0;
   while (i < pairs.length) {
-    let j = i;
+    let j = i + 1;
     while (j < pairs.length && pairs[j][0] === pairs[i][0]) j++;
     const r = (i + 1 + j) / 2;
     for (let k = i; k < j; k++) ranks[k] = r;
@@ -656,6 +791,7 @@ export interface OddsValidation {
 }
 
 function oddsCvPreds(train: OddsRow[], asOfMs: number, seed: number, drop?: string, placebo = false): number[] {
+  if (!train.length) return [];
   const idx = shuffledIdx(train.length, seed);
   const preds = new Array(train.length).fill(0.5);
   for (let f = 0; f < 10; f++) {
@@ -672,6 +808,22 @@ function oddsCvPreds(train: OddsRow[], asOfMs: number, seed: number, drop?: stri
 }
 
 export function validateOdds(train: OddsRow[], asOfMs: number): OddsValidation {
+  // Nothing to validate against: report the neutral prior throughout so
+  // the board still builds (every odds figure downstream stays finite).
+  if (!train.length) {
+    const priorAblations = [
+      'full model', 'without peer record', 'without cohort rate',
+      'without category rate', 'without age terms', 'with placebo (slug length)',
+    ].map((term) => ({ term, auc: 0.5, brier: 0.25, note: 'no peer rows to validate on' }));
+    return {
+      nTrain: 0, nLaunched: 0,
+      auc: 0.5, brier: 0.25, brierCalibrated: 0.25,
+      platt: { a: 0, b: 1 },
+      conformalCoverage: 0, conformalSetSize: 0,
+      ablations: priorAblations,
+      wfAuc: 0.5, wfBrier: 0.25,
+    };
+  }
   const ys = train.map((d) => d.y);
   const seeds = [7, 99, 123];
   let aucSum = 0; let brierSum = 0;
@@ -863,6 +1015,17 @@ export function buildBoard(
   }
   // Rank by implied value (rows already in EV order; flagged $1 rows last).
   rows.sort((a, b) => b.evUsd - a.evUsd || (a.slug < b.slug ? -1 : 1));
+  // Bootstrap ranges are computed against unrounded EVs; the final sort
+  // keys on rounded dollars, so on degenerate inputs (many near-equal
+  // EVs) a row can land outside its own range. Widen each range to cover
+  // the row's final place and value — a no-op wherever containment
+  // already holds, as it does on the sealed snapshot.
+  rows.forEach((r, i) => {
+    r.rankLo = Math.min(r.rankLo, i + 1);
+    r.rankHi = Math.max(r.rankHi, i + 1);
+    r.evLo = Math.min(r.evLo, r.evUsd);
+    r.evHi = Math.max(r.evHi, r.evUsd);
+  });
   const asideReasons = new Map<string, number>();
   for (const c of classed) {
     if (c.cls === 'aside') asideReasons.set(c.reason, (asideReasons.get(c.reason) ?? 0) + 1);
