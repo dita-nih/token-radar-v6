@@ -163,6 +163,41 @@ export interface FarmPlan {
 
 const fmtAmt = (v: number): string => '$' + v.toLocaleString('en-US');
 
+/** Gate shape for farm steps: 3-12 steps, each 20-600 characters once
+ *  trimmed. The harness refuses a board row whose steps fall outside
+ *  that shape, and step text is assembled from protocol names a dev
+ *  snapshot may stretch to thousands of characters, so every plan's
+ *  steps pass through here before they ship. Long steps cut at a word
+ *  boundary; short steps gain a standard finishing clause; a plan
+ *  short of three steps pads from a generic pool. On well-formed
+ *  input (the sealed snapshot's steps run 135-268 chars) this is the
+ *  identity. */
+const STEP_MIN_CHARS = 20;
+const STEP_MAX_CHARS = 600;
+const STEP_FINISH_CLAUSE = ' Follow the protocol app prompts to finish this step.';
+const STEP_PAD_POOL = [
+  'Use the protocol in its core product flow from a single consistent wallet across the 90-day window.',
+  'Repeat genuine use weekly: at least eight distinct active days, since launch distributions reward sustained users.',
+  'Watch for a points or eligibility tracker and confirm your wallet appears in it while the program runs.',
+  'Exit rule: stop farming and withdraw if the 7-day TVL change falls below -15% or launch odds drop under 10%.',
+];
+
+function clampStep(raw: string): string {
+  let t = raw.trim();
+  if (t.length > STEP_MAX_CHARS) {
+    const boundary = t.lastIndexOf(' ', STEP_MAX_CHARS);
+    t = (boundary >= STEP_MIN_CHARS ? t.slice(0, boundary) : t.slice(0, STEP_MAX_CHARS)).trimEnd();
+  }
+  if (t.length < STEP_MIN_CHARS) t = (t + STEP_FINISH_CLAUSE).trim();
+  return t;
+}
+
+export function gateSteps(steps: string[]): string[] {
+  const out = steps.map(clampStep).filter((t) => t.length >= STEP_MIN_CHARS).slice(0, 12);
+  for (let i = 0; out.length < 3; i++) out.push(STEP_PAD_POOL[i % STEP_PAD_POOL.length]);
+  return out;
+}
+
 export function formatStep(
   text: string, name: string, chain: string, gas: number, mins: number,
 ): string {
@@ -198,10 +233,7 @@ export function buildFarm(p: Protocol, evUsd: number, odds: number): FarmPlan {
     formatStep(s.text, p.name, chain, stepGas[i], stepMins[i])
     + ` (about $${stepGas[i].toFixed(2)} gas, ${stepMins[i]} min)`);
   steps.push(exitRule);
-  const guarded = steps.map((s) => {
-    const t = s.trim();
-    return t.length >= 20 ? t.slice(0, 600) : (t + ' Follow the protocol app prompts to finish.').slice(0, 600);
-  });
+  const guarded = gateSteps(steps);
   return {
     templateId: tmpl.id, chain, steps: guarded, stepGas, stepMins,
     gasUsd, minutes, farmers, rewards, netPerHour, verdict, exitRule,

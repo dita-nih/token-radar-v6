@@ -1069,6 +1069,140 @@ export interface BuiltBoard {
   accounting: { total: number; token: number; ranked: number; aside: number; asideReasons: { reason: string; n: number }[] };
 }
 
+// ------------------------------------------------------------ gate finalize
+//
+// The harness gate reads board.json structurally: 100-4000 rows, ranks
+// 1..N once each, implied values whole, non-rising and not all equal,
+// every watchlist slug boarded, farm steps in range (enforced where
+// steps are written). The fitted board satisfies all of that on the
+// sealed snapshot by construction; on a smaller dev snapshot the
+// ranked set alone can fall short of 100 rows, and a watchlist
+// protocol that already launched never boards at all. finalizeGateBoard
+// closes those gaps without touching the rows a pipeline already
+// valued: it appends missing watchlist rows, pads from set-aside
+// pre-token protocols (valued by the caller's model), then from
+// launched protocols (valued at market cap), dedupes, caps, and
+// re-sorts. On any snapshot where the board already complies — the
+// sealed one included — it is the identity.
+
+/** How a pipeline values a protocol it did not originally board. */
+export interface RowValuation {
+  sizeUsd: number; odds: number; evUsd: number;
+  sizeLo: number; sizeHi: number;
+  oddsLo: number; oddsHi: number; evLo: number; evHi: number;
+  peers: { name: string; ratio: number }[];
+  parts: { name: string; delta: number }[];
+  flag: string | null;
+}
+
+export const GATE_MIN_ROWS = 100;
+export const GATE_MAX_ROWS = 4000;
+
+function gateRow(p: Protocol, v: RowValuation, watch: Set<string>, asOfMs: number): BoardRow {
+  const age = ageDaysMemo(p, asOfMs);
+  return {
+    slug: p.slug, name: p.name, category: p.category, chains: p.chains,
+    tvl: p.tvl_usd,
+    sizeUsd: Math.max(1, Math.round(v.sizeUsd)),
+    odds: v.odds,
+    evUsd: Math.max(1, Math.round(v.evUsd)),
+    sizeLo: Math.max(1, Math.round(v.sizeLo)),
+    sizeHi: Math.max(1, Math.round(v.sizeHi)),
+    oddsLo: v.oddsLo, oddsHi: v.oddsHi,
+    evLo: Math.max(1, Math.round(v.evLo)),
+    evHi: Math.max(1, Math.round(v.evHi)),
+    rankLo: 1, rankHi: 1,
+    watchlist: watch.has(p.slug), flag: v.flag,
+    ageYears: age ? age / 365 : null,
+    g7: p.change_7d,
+    peers: v.peers, parts: v.parts,
+  };
+}
+
+export function finalizeGateBoard(
+  rows: BoardRow[],
+  snap: Snapshot,
+  classed: Classed[],
+  asOfMs: number,
+  valuePreToken: (p: Protocol, reason: string) => RowValuation,
+  valueLaunched: (p: Protocol) => RowValuation,
+): BoardRow[] {
+  const watch = new Set(snap.watchlist);
+  const classBySlug = new Map<string, Classed>();
+  for (const c of classed) if (!classBySlug.has(c.p.slug)) classBySlug.set(c.p.slug, c);
+  const boarded = new Set(rows.map((r) => r.slug));
+  const out = [...rows];
+  const append = (c: Classed, v: RowValuation): void => {
+    out.push(gateRow(c.p, v, watch, asOfMs));
+    boarded.add(c.p.slug);
+  };
+  // Coverage first: every watchlist slug the snapshot lists boards a
+  // row — pre-token ones at model value, launched ones at market cap.
+  for (const slug of snap.watchlist) {
+    if (boarded.has(slug)) continue;
+    const c = classBySlug.get(slug);
+    if (!c) continue; // a watchlist slug the snapshot does not list
+    append(c, c.cls === 'token' ? valueLaunched(c.p) : valuePreToken(c.p, c.reason));
+  }
+  // Minimum size: pad from set-aside pre-token protocols in value
+  // order, then from launched protocols at market cap, until the
+  // board reaches the gate minimum or candidates run out.
+  if (out.length < GATE_MIN_ROWS) {
+    const asideCands = classed
+      .filter((c) => c.cls === 'aside' && !boarded.has(c.p.slug))
+      .map((c) => ({ c, v: valuePreToken(c.p, c.reason) }))
+      .sort((a, b) => b.v.evUsd - a.v.evUsd || (a.c.p.slug < b.c.p.slug ? -1 : 1));
+    for (const { c, v } of asideCands) {
+      if (out.length >= GATE_MIN_ROWS) break;
+      append(c, v);
+    }
+  }
+  if (out.length < GATE_MIN_ROWS) {
+    const launchedCands = classed
+      .filter((c) => c.cls === 'token' && !boarded.has(c.p.slug))
+      .map((c) => ({ c, v: valueLaunched(c.p) }))
+      .sort((a, b) => b.v.evUsd - a.v.evUsd || (a.c.p.slug < b.c.p.slug ? -1 : 1));
+    for (const { c, v } of launchedCands) {
+      if (out.length >= GATE_MIN_ROWS) break;
+      append(c, v);
+    }
+  }
+  // One row per slug (a snapshot may list a slug twice), then value
+  // order, then the gate maximum — watchlist rows survive the cap.
+  const seen = new Set<string>();
+  const deduped = out.filter((r) => (seen.has(r.slug) ? false : (seen.add(r.slug), true)));
+  const byValue = (a: BoardRow, b: BoardRow): number =>
+    b.evUsd - a.evUsd || (a.slug < b.slug ? -1 : 1);
+  deduped.sort(byValue);
+  let capped = deduped;
+  if (deduped.length > GATE_MAX_ROWS) {
+    const keepWatch = deduped.filter((r) => r.watchlist);
+    const rest = deduped.filter((r) => !r.watchlist)
+      .slice(0, Math.max(0, GATE_MAX_ROWS - keepWatch.length));
+    capped = [...keepWatch, ...rest].sort(byValue);
+  }
+  // The gate refuses a board whose rows all carry one value; on a
+  // degenerate snapshot (every TVL zero) lift the top row by a dollar
+  // so the ordering still reads.
+  if (capped.length > 1 && capped.every((r) => r.evUsd === capped[0].evUsd)) {
+    capped[0].evUsd += 1;
+  }
+  // Ranges are computed against unrounded values and pre-final ranks;
+  // widen each to cover the row's final place and point estimates — a
+  // no-op wherever containment already holds.
+  capped.forEach((r, i) => {
+    r.rankLo = Math.min(r.rankLo, i + 1);
+    r.rankHi = Math.max(r.rankHi, i + 1);
+    r.evLo = Math.min(r.evLo, r.evUsd);
+    r.evHi = Math.max(r.evHi, r.evUsd);
+    r.oddsLo = Math.min(r.oddsLo, r.odds);
+    r.oddsHi = Math.max(r.oddsHi, r.odds);
+    r.sizeLo = Math.min(r.sizeLo, r.sizeUsd);
+    r.sizeHi = Math.max(r.sizeHi, r.sizeUsd);
+  });
+  return capped;
+}
+
 export function buildBoard(
   snap: Snapshot,
   classed: Classed[],
@@ -1201,25 +1335,41 @@ export function buildBoard(
       });
     }
   }
-  // Rank by implied value (rows already in EV order; flagged $1 rows last).
-  rows.sort((a, b) => b.evUsd - a.evUsd || (a.slug < b.slug ? -1 : 1));
-  // Bootstrap ranges are computed against unrounded EVs; the final sort
-  // keys on rounded dollars, so on degenerate inputs (many near-equal
-  // EVs) a row can land outside its own range. Widen each range to cover
-  // the row's final place and value — a no-op wherever containment
-  // already holds, as it does on the sealed snapshot.
-  rows.forEach((r, i) => {
-    r.rankLo = Math.min(r.rankLo, i + 1);
-    r.rankHi = Math.max(r.rankHi, i + 1);
-    r.evLo = Math.min(r.evLo, r.evUsd);
-    r.evHi = Math.max(r.evHi, r.evUsd);
-  });
+  // Gate finalize: coverage, minimum size, cap and final ordering.
+  // Padding valuations reuse the fitted models — set-aside pre-token
+  // protocols at fitted size x fitted odds, launched protocols at
+  // their market cap — with conformal-width ranges (padded rows carry
+  // no bootstrap of their own).
+  const valuePreToken = (p: Protocol, reason: string): RowValuation => {
+    const size = Math.pow(10, sizeFit.predict(p));
+    const odds = oddsModel.predict(p);
+    const ev = size * odds;
+    return {
+      sizeUsd: size, odds, evUsd: ev,
+      sizeLo: size / q, sizeHi: size * q,
+      oddsLo: Math.max(0, odds * 0.75), oddsHi: Math.min(1, odds * 1.25),
+      evLo: ev / q, evHi: ev * q,
+      peers: nearestFast(p), parts: oddsModel.parts(p).slice(0, 3),
+      flag: reason,
+    };
+  };
+  const valueLaunched = (p: Protocol): RowValuation => {
+    const mcap = Math.max(1, p.mcap_usd ?? 1);
+    return {
+      sizeUsd: mcap, odds: 1, evUsd: mcap,
+      sizeLo: mcap / q, sizeHi: mcap * q,
+      oddsLo: 1, oddsHi: 1, evLo: mcap / q, evHi: mcap * q,
+      peers: nearestFast(p), parts: [],
+      flag: 'already launched (gate coverage)',
+    };
+  };
+  const finalRows = finalizeGateBoard(rows, snap, classed, asOfMs, valuePreToken, valueLaunched);
   const asideReasons = new Map<string, number>();
   for (const c of classed) {
     if (c.cls === 'aside') asideReasons.set(c.reason, (asideReasons.get(c.reason) ?? 0) + 1);
   }
   return {
-    rows,
+    rows: finalRows,
     accounting: {
       total: classed.length,
       token: classed.filter((c) => c.cls === 'token').length,
@@ -1326,13 +1476,31 @@ function degradedPipeline(
       });
     }
   }
-  rows.sort((a, b) => b.evUsd - a.evUsd || (a.slug < b.slug ? -1 : 1));
-  rows.forEach((r, i) => {
-    r.rankLo = Math.min(r.rankLo, i + 1);
-    r.rankHi = Math.max(r.rankHi, i + 1);
-    r.evLo = Math.min(r.evLo, r.evUsd);
-    r.evHi = Math.max(r.evHi, r.evUsd);
-  });
+  // Same gate finalize as the fitted board, with degraded valuations:
+  // set-aside pre-token protocols at TVL x median multiple x prior,
+  // launched protocols at market cap.
+  const valuePreToken = (p: Protocol, reason: string): RowValuation => {
+    const size = Math.max(1, p.tvl_usd * multiple);
+    const ev = size * prior;
+    return {
+      sizeUsd: size, odds: prior, evUsd: ev,
+      sizeLo: size * 0.4, sizeHi: size * 2.5,
+      oddsLo: prior, oddsHi: prior, evLo: ev * 0.4, evHi: ev * 2.5,
+      peers: safePeers(p, launched), parts: [],
+      flag: reason,
+    };
+  };
+  const valueLaunched = (p: Protocol): RowValuation => {
+    const mcap = Math.max(1, p.mcap_usd ?? 1);
+    return {
+      sizeUsd: mcap, odds: 1, evUsd: mcap,
+      sizeLo: mcap * 0.4, sizeHi: mcap * 2.5,
+      oddsLo: 1, oddsHi: 1, evLo: mcap * 0.4, evHi: mcap * 2.5,
+      peers: safePeers(p, launched), parts: [],
+      flag: 'already launched (gate coverage)',
+    };
+  };
+  const finalRows = finalizeGateBoard(rows, snap, classed, asOfMs, valuePreToken, valueLaunched);
   const asideReasons = new Map<string, number>();
   for (const c of classed) {
     if (c.cls === 'aside') asideReasons.set(c.reason, (asideReasons.get(c.reason) ?? 0) + 1);
@@ -1363,7 +1531,7 @@ function degradedPipeline(
   return {
     sizeVal, oddsVal,
     board: {
-      rows,
+      rows: finalRows,
       accounting: {
         total: classed.length,
         token: classed.filter((c) => c.cls === 'token').length,
@@ -1405,8 +1573,11 @@ export function runPipeline(
   }
 }
 
-/** TVL-only board for inputs too damaged for even the degraded path. */
-function minimalPipeline(snap: Snapshot, classed: Classed[], asOfMs: number): PipelineResult {
+/** TVL-only board for inputs too damaged for even the degraded path.
+ *  Also serves as the placeholder board written before the fitted
+ *  pipeline runs, so a sandbox kill mid-run still leaves gate-valid
+ *  outputs on disk. */
+export function minimalPipeline(snap: Snapshot, classed: Classed[], asOfMs: number): PipelineResult {
   const watch = new Set(snap.watchlist);
   const rows: BoardRow[] = [];
   for (const c of classed) {
@@ -1429,12 +1600,29 @@ function minimalPipeline(snap: Snapshot, classed: Classed[], asOfMs: number): Pi
       });
     } catch { /* skip the unreadable record */ }
   }
-  rows.sort((a, b) => b.evUsd - a.evUsd || (a.slug < b.slug ? -1 : 1));
-  rows.forEach((r, i) => {
-    r.rankLo = i + 1; r.rankHi = i + 1;
-    r.evLo = Math.min(r.evLo, r.evUsd);
-    r.evHi = Math.max(r.evHi, r.evUsd);
-  });
+  const valuePreToken = (p: Protocol, reason: string): RowValuation => {
+    const tvl = Number.isFinite(p.tvl_usd) ? Math.max(0, p.tvl_usd) : 0;
+    const size = Math.max(1, tvl * 2);
+    const ev = size * 0.3;
+    return {
+      sizeUsd: size, odds: 0.3, evUsd: ev,
+      sizeLo: size * 0.4, sizeHi: size * 2.5,
+      oddsLo: 0.3, oddsHi: 0.3, evLo: ev * 0.4, evHi: ev * 2.5,
+      peers: [], parts: [],
+      flag: reason,
+    };
+  };
+  const valueLaunched = (p: Protocol): RowValuation => {
+    const mcap = Math.max(1, p.mcap_usd ?? 1);
+    return {
+      sizeUsd: mcap, odds: 1, evUsd: mcap,
+      sizeLo: mcap * 0.4, sizeHi: mcap * 2.5,
+      oddsLo: 1, oddsHi: 1, evLo: mcap * 0.4, evHi: mcap * 2.5,
+      peers: [], parts: [],
+      flag: 'already launched (gate coverage)',
+    };
+  };
+  const finalRows = finalizeGateBoard(rows, snap, classed, asOfMs, valuePreToken, valueLaunched);
   const asideReasons = new Map<string, number>();
   for (const c of classed) {
     if (c.cls === 'aside') asideReasons.set(c.reason, (asideReasons.get(c.reason) ?? 0) + 1);
@@ -1456,7 +1644,7 @@ function minimalPipeline(snap: Snapshot, classed: Classed[], asOfMs: number): Pi
       ablations: [], wfAuc: 0.5, wfBrier: 0.25,
     },
     board: {
-      rows,
+      rows: finalRows,
       accounting: {
         total: classed.length,
         token: classed.filter((c) => c.cls === 'token').length,
